@@ -1,0 +1,71 @@
+# Section 3 · machine-readable half of the design. Numbers recomputed by `python run.py s3 check`.
+# Arithmetic: scratch sizing script (ceil(λ·share/(X·ρ)), L = λW, cost) — DESIGN.md explains WHY.
+app:
+  name: "LogiX-VN parcel image classifier"
+  one_line: "Cameras on 500 sorting lines photograph each parcel; a ResNet-18 classifies it so the diverter picks the right chute"
+load:
+  peak_rps: 3000          # img/s at peak
+  peak_to_avg: 3
+  slo_p95_ms: 200
+  assumption_why: "Assumption: today 1 pilot station (~5 lines); 100x = 500 lines x 6 parcels/s x 1 image/parcel = 3000 img/s at shift peaks. Average is ~1/3 (night shift, idle gaps). 200 ms p95 because the diverter gate is ~0.5 s down the belt; the rest is camera + network + actuation."
+tiers:
+  - name: "preprocess"
+    kind: "Deployment"
+    bound: "cpu"
+    load_share: 1.0
+    per_replica_rps: 750      # 4 vCPU, JPEG decode+resize in C libs with threads (~250 img/s/core, ~75% efficiency, cf. S2 W2 threads 5.77x on 8)
+    target_util: 0.6
+    replicas_peak: 7          # ceil(3000 / (750*0.6))
+    replicas_min: 2
+    latency_s: 0.010
+    in_flight: 30.0           # 3000 * 0.010
+    cold_start_s: 5
+    scale_signal: "concurrency"
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: "classifier-gpu"
+    kind: "Deployment"
+    bound: "gpu"
+    load_share: 1.0
+    per_replica_rps: 4000     # conservative: S1 batch-16 fp32 measured 4575 img/s; dynamic batch <= 32, 20 ms wait (not batch 256: filling 256 at 3000 rps takes 85 ms)
+    target_util: 0.5
+    replicas_peak: 2          # ceil(3000 / (4000*0.5))
+    replicas_min: 1
+    latency_s: 0.040          # 20 ms batching wait + ~6 ms compute + queueing
+    in_flight: 120.0          # 3000 * 0.040
+    cold_start_s: 45          # node already up: image pull from cache + CUDA init + load; model part alone is T_cold = 0.19 s (S1)
+    scale_signal: "queue_depth"
+    gpu: {type: "nvidia-t4", per_replica: 1, sharing: dedicated}
+  - name: "result-writer"
+    kind: "Deployment"
+    bound: "io"
+    load_share: 1.0
+    per_replica_rps: 2000     # async writes to sorter PLC/DB (S2: async on IO work 7.83x with 8 in flight)
+    target_util: 0.6
+    replicas_peak: 3          # ceil(3000 / (2000*0.6))
+    replicas_min: 1
+    latency_s: 0.020
+    in_flight: 60.0           # 3000 * 0.020
+    cold_start_s: 3
+    scale_signal: "queue_depth"
+    gpu: {type: none, per_replica: 0, sharing: none}
+evidence:
+  from_s1: {X_gpu_img_s: 37568.350829734176, T_cold_s: 0.19014169997535646}
+  from_s2: {queue_policy_p95_wait_s: 2, cpu_policy_p95_wait_s: 109}
+cost:
+  gpu_hour_usd: 0.35            # assumption: cloud T4 on-demand price
+  gpu_hours_per_day_min: 24     # 1 GPU all day
+  gpu_hours_per_day_peak: 48    # 2 GPUs all day (upper bound)
+  usd_per_1k_requests: 0.0004   # typical day: GPU 2x8h + 1x16h = 32 GPU-h ($11.2) + 584 vCPU-h x $0.04 ($23.4) = $34.6 / 86.4 M images
+failure_modes:
+  - what: "New lighting / camera angle on some lines shifts the image distribution; model confidently picks wrong chutes"
+    detect: "per-line share of low-confidence predictions (max softmax < 0.6) and mis-sort reports from chute scanners vs a 7-day baseline"
+    respond: "route low-confidence parcels of that line to the manual-sort lane, sample images for relabelling, roll out a retrained model per line with canary"
+  - what: "Shift-start burst: arrivals jump ~3x within a minute, faster than a new GPU pod becomes Ready (45 s)"
+    detect: "GPU queue depth and p95 end-to-end latency > 150 ms; ready < desired replicas"
+    respond: "scale on queue depth (not CPU), pre-scale by schedule 10 min before each shift, let the batcher grow to 64 while the queue is long"
+  - what: "Classifier pod Running but not Ready (CUDA init or weights download stuck) or a GPU node lost"
+    detect: "readinessProbe failing (only passes after weights loaded + one warm-up batch), kube_deployment_status_replicas_available < 2 at peak, DCGM Xid errors"
+    respond: "keep >= 2 replicas on different nodes at peak (PDB), weights baked into the image, alert on-call; until recovered, parcels default to the recirculation loop"
+  - what: "Decision arrives after the parcel passed the diverter gate"
+    detect: "count of late decisions per line (result timestamp > gate time)"
+    respond: "diverter falls back to the recirculation chute, never a guessed chute; investigate the slow tier via per-tier latency"

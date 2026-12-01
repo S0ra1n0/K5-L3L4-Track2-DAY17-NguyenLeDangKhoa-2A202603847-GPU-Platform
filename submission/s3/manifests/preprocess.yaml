@@ -1,0 +1,44 @@
+# CPU tier: JPEG decode + resize to 64x64 uint8 (C libs, thread pool), sends 12 KB tensors to the GPU tier.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: preprocess
+  namespace: logix-sorting
+  labels: {app: preprocess}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: preprocess}
+  template:
+    metadata:
+      labels: {app: preprocess}
+    spec:
+      containers:
+        - name: preprocess
+          image: registry.logix.example/parcel-preprocess:1.0.0
+          env:
+            - {name: WORKER_THREADS, value: "4"}
+            - {name: CLASSIFIER_URL, value: "http://classifier-gpu.logix-sorting"}
+          ports:
+            - {name: http, containerPort: 8080}
+          resources:
+            requests: {cpu: "4", memory: 2Gi}
+            limits: {cpu: "4", memory: 2Gi}
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: preprocess
+  namespace: logix-sorting
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: preprocess}
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Pods
+      pods:
+        metric: {name: http_requests_in_flight}
+        target: {type: AverageValue, averageValue: "8"}

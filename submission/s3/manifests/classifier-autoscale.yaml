@@ -1,0 +1,26 @@
+# Scale the GPU tier on queue depth (KEDA), not CPU: an IO-waiting / GPU-bound pod shows low CPU
+# while the queue grows (S2: CPU policy p95 wait 109 s vs queue policy 2 s).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: classifier-gpu
+  namespace: logix-sorting
+spec:
+  scaleTargetRef:
+    name: classifier-gpu
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  pollingInterval: 5
+  cooldownPeriod: 300          # scale down slowly: a GPU pod costs ~45 s of cold start to get back
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(classifier_queue_depth{namespace="logix-sorting"})
+        threshold: "120"       # ~ L = λW in flight at peak per design.yaml
+    - type: cron                # pre-scale before each shift start
+      metadata:
+        timezone: Asia/Ho_Chi_Minh
+        start: "50 5,13,21 * * *"
+        end: "30 6,14,22 * * *"
+        desiredReplicas: "2"
