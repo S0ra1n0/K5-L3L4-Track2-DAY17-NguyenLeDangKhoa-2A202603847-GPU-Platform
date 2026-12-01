@@ -1,0 +1,45 @@
+{
+  "n": 8,
+  "seconds": {
+    "w1/sequential": 3.293218299979344,
+    "w1/threads": 3.2967204998712987,
+    "w1/processes": 1.8418459000531584,
+    "w1/async": 3.39456870011054,
+    "w2/sequential": 2.020101600093767,
+    "w2/threads": 0.3498763998504728,
+    "w2/processes": 1.202886999817565,
+    "w2/async": 1.9569767001084983,
+    "w3/sequential": 6.985124800121412,
+    "w3/threads": 0.8967618001624942,
+    "w3/processes": 1.6360033999662846,
+    "w3/async": 0.8925284999422729
+  },
+  "time": 1796136533.2922437,
+  "fingerprint": {
+    "python": "3.12.10",
+    "os": "Windows 11",
+    "machine": "AMD64",
+    "cpu_count": 16,
+    "node_hash": "5176bd023294",
+    "time": 1796136533.5025718,
+    "nvidia_smi": {
+      "name": "NVIDIA GeForce RTX 3070 Laptop GPU",
+      "driver": "610.60",
+      "memory": "8192 MiB",
+      "uuid_hash": "77fe0cdc0a46"
+    },
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0",
+    "torch_hip": null,
+    "cuda_available": true,
+    "gpu": "NVIDIA GeForce RTX 3070 Laptop GPU",
+    "capability": [
+      8,
+      6
+    ],
+    "cudnn": 92400,
+    "mps_available": false
+  },
+  "predictions_sha": "1981ced30c9ecb1a",
+  "predictions_mtime": 1796136491.4666734
+}
