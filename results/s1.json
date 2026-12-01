@@ -1,0 +1,11 @@
+{
+  "source": "bench_train-b64.json",
+  "gpu": "NVIDIA GeForce RTX 3070 Laptop GPU",
+  "valid": true,
+  "X_gpu_img_s": 37568.350829734176,
+  "batch": 256,
+  "p50_ms": 5.42290008161217,
+  "p95_ms": 5.725800059735775,
+  "T_cold_s": 0.19014169997535646,
+  "time": 1796132302.5414274
+}

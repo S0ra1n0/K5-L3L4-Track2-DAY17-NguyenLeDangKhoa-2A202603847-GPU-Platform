@@ -25,24 +25,55 @@ from PIL import Image
 from lab.common import DATA
 
 IMAGE_SIZE = 64          # the camera crop size used at the sorting station
-BATCH_SIZE = 16
-INFER_BATCH = 16
+BATCH_SIZE = 64
+INFER_BATCH = 256
 NUM_WORKERS = 0
 MEAN, STD = (0.491, 0.482, 0.447), (0.247, 0.243, 0.262)
 
 
 class ParcelImages(torch.utils.data.Dataset):
+    """Raw uint8 32x32 HWC images; resize + normalise now happen on the GPU (gpu_preprocess)."""
     def __init__(self, split: str):
         d = np.load(DATA / "cifar10k.npz")
-        self.x, self.y = d[f"x_{split}"], d[f"y_{split}"]
-        self.tf = T.Compose([T.ToTensor(), T.Normalize(MEAN, STD)])
+        self.x = torch.from_numpy(d[f"x_{split}"]).permute(0, 3, 1, 2).contiguous()  # uint8 NCHW
+        self.y = torch.from_numpy(d[f"y_{split}"].astype(np.int64))
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, i):
-        img = Image.fromarray(self.x[i]).resize((IMAGE_SIZE, IMAGE_SIZE), Image.BILINEAR)
-        return self.tf(img), int(self.y[i])
+        return self.x[i], self.y[i]
+
+
+class BatchLoader:
+    """Slices whole batches out of the in-memory uint8 tensor (no per-image Python work)."""
+    def __init__(self, ds: ParcelImages, batch_size: int, shuffle: bool):
+        self.dataset, self.batch_size, self.shuffle = ds, batch_size, shuffle
+
+    def __len__(self):
+        return (len(self.dataset) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        n = len(self.dataset)
+        idx = torch.randperm(n) if self.shuffle else torch.arange(n)
+        for i in range(0, n, self.batch_size):
+            j = idx[i:i + self.batch_size]
+            yield self.dataset.x[j], self.dataset.y[j]
+
+
+_MEAN_STD = {}
+
+
+def gpu_preprocess(x):
+    """uint8 NCHW 32x32 on device -> normalised float 64x64 (same maths as PIL bilinear + ToTensor + Normalize)."""
+    key = x.device
+    if key not in _MEAN_STD:
+        _MEAN_STD[key] = (torch.tensor(MEAN, device=x.device).view(1, 3, 1, 1),
+                          torch.tensor(STD, device=x.device).view(1, 3, 1, 1))
+    mean, std = _MEAN_STD[key]
+    x = x.float().div_(255)
+    x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
+    return (x - mean) / std
 
 
 def build_model() -> torch.nn.Module:
@@ -54,34 +85,34 @@ def make_optimizer(model):
 
 
 def train_loader():
-    return torch.utils.data.DataLoader(ParcelImages("train"), batch_size=BATCH_SIZE,
-                                       shuffle=True, num_workers=NUM_WORKERS)
+    return BatchLoader(ParcelImages("train"), BATCH_SIZE, shuffle=True)
 
 
 def infer_loader():
-    return torch.utils.data.DataLoader(ParcelImages("test"), batch_size=INFER_BATCH,
-                                       shuffle=False, num_workers=NUM_WORKERS)
+    return BatchLoader(ParcelImages("test"), INFER_BATCH, shuffle=False)
 
 
 def train_one_epoch(model, opt, loader, device) -> list[float]:
     model.train()
+    model.to(memory_format=torch.channels_last)
+    scaler = torch.amp.GradScaler("cuda")
     losses = []
     for step, (x, y) in enumerate(loader):
         x, y = x.to(device), y.to(device)
-        loss = F.cross_entropy(model(x), y)
+        with torch.autocast("cuda", dtype=torch.float16):   # fp16 tensor cores on sm_86
+            loss = F.cross_entropy(model(gpu_preprocess(x).contiguous(memory_format=torch.channels_last)), y)
         opt.zero_grad()
-        loss.backward()
-        opt.step()
-        losses.append(loss.item())
-        if step % 100 == 0:
-            print(f"  step {step:4d}  loss {np.mean(losses[-100:]):.3f}")
-    return losses
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        losses.append(loss.detach())          # stays on GPU: no CPU<->GPU sync per step
+    return torch.stack(losses).float().cpu().tolist()   # one sync at the end of the epoch
 
 
 def prepare_for_inference(model, device):
-    return model.to(device).eval()
+    return model.to(device).eval().half().to(memory_format=torch.channels_last)
 
 
 @torch.no_grad()
 def infer_step(model, x):
-    return model(x)
+    return model(gpu_preprocess(x).half().contiguous(memory_format=torch.channels_last))
